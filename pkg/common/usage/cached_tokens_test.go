@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -90,6 +91,13 @@ func TestReplaceCachedTokens(t *testing.T) {
 			want: `{"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":7}}}`,
 		},
 		{
+			// Only usage is decoded: key order and number formatting elsewhere
+			// stay as the worker wrote them.
+			name: "json values outside usage",
+			body: `{"choices":[{"message":{"role":"assistant","content":"hi"},"index":0,"logprobs":{"content":[{"token":"hi","logprob":0.0}]}}],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`,
+			want: `{"choices":[{"message":{"role":"assistant","content":"hi"},"index":0,"logprobs":{"content":[{"token":"hi","logprob":0.0}]}}],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":7}}}`,
+		},
+		{
 			// Responses reports input_tokens_details; the prompt_tokens_details
 			// the other routes use must not be added alongside it.
 			name: "responses usage",
@@ -112,6 +120,22 @@ func TestReplaceCachedTokens(t *testing.T) {
 			name: "streamed usage frame without cached tokens",
 			body: "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"prompt_tokens_details\":{}}}\n\ndata: [DONE]\n",
 			want: "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\ndata: [DONE]\n",
+		},
+		{
+			name: "streamed responses completed event",
+			body: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":64,\"input_tokens_details\":{\"cached_tokens\":500},\"total_tokens\":68}}}\n\n",
+			want: "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":64,\"input_tokens_details\":{\"cached_tokens\":7},\"total_tokens\":68}},\"type\":\"response.completed\"}\n\n",
+		},
+		{
+			name: "streamed responses incomplete event",
+			body: "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":64,\"input_tokens_details\":{\"cached_tokens\":500}}}}\n\n",
+			want: "data: {\"response\":{\"usage\":{\"input_tokens\":64,\"input_tokens_details\":{\"cached_tokens\":7}}},\"type\":\"response.incomplete\"}\n\n",
+		},
+		{
+			// Responses events before the terminal one carry no usage.
+			name: "streamed responses event without usage",
+			body: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"usage\":null}}\n\n",
+			want: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"usage\":null}}\n\n",
 		},
 		{
 			name: "non-JSON streamed data lines",
@@ -177,6 +201,10 @@ func TestCachedTokens(t *testing.T) {
 		{
 			name:  "usage without prompt token details",
 			block: map[string]any{"prompt_tokens": float64(64)},
+		},
+		{
+			name:  "null prompt token details",
+			block: map[string]any{"prompt_tokens": float64(64), "prompt_tokens_details": nil},
 		},
 		{
 			name:   "explicit zero",
@@ -402,6 +430,47 @@ func TestResponseWriter_PreservesReaderFrom(t *testing.T) {
 	}
 }
 
+// A passthrough writer has already forwarded an unterminated last line when
+// the flush runs, so the flush may only observe it: writing it again would
+// send the client the line twice, and skipping the observer would lose a
+// usage block that arrived without a trailing newline.
+func TestResponseWriter_PassthroughFlushObservesUnterminatedTailOnce(t *testing.T) {
+	tests := []struct {
+		name      string
+		tail      string
+		wantSeen  int
+		wantCount float64
+	}{
+		{name: "usage frame", tail: `data: {"choices":[],"usage":{"prompt_tokens":64}}`, wantSeen: 1, wantCount: 64},
+		{name: "done marker", tail: `data: [DONE]`, wantSeen: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			var seen []map[string]any
+			writer, finalize := NewResponseWriter(recorder, Options{OnUsage: func(block map[string]any) {
+				seen = append(seen, block)
+			}}, true)
+
+			body := "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n" + test.tail
+			writeChunk(t, writer, body)
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := recorder.Body.String(); got != body {
+				t.Fatalf("passthrough body changed or duplicated the tail:\n got %q\nwant %q", got, body)
+			}
+			if len(seen) != test.wantSeen {
+				t.Fatalf("observer saw %d usage blocks, want %d", len(seen), test.wantSeen)
+			}
+			if test.wantSeen == 1 && seen[0][reqcommon.FieldPromptTokens] != test.wantCount {
+				t.Fatalf("observed prompt_tokens = %v, want %v", seen[0][reqcommon.FieldPromptTokens], test.wantCount)
+			}
+		})
+	}
+}
+
 func writeChunk(t *testing.T, w http.ResponseWriter, chunk string) {
 	t.Helper()
 	n, err := w.Write([]byte(chunk))
@@ -445,5 +514,403 @@ func BenchmarkReplaceCachedTokensSSELineUsageFrame(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		replaceCachedTokensSSELine(benchUsageFrame, 512)
+	}
+}
+
+// A large non-streaming response, written in the 32 KiB chunks
+// httputil.ReverseProxy writes. The two sizes show how the cost scales.
+func BenchmarkResponseWriterChunkedJSON(b *testing.B) {
+	const entry = `{"token":"the","logprob":-0.1234567,"bytes":[116,104,101],"top_logprobs":[{"token":"the","logprob":-0.1234567,"bytes":[116,104,101]},{"token":"a","logprob":-2.5,"bytes":[97]}]}`
+	for _, size := range []struct {
+		name  string
+		bytes int
+	}{{"1MiB", 1 << 20}, {"8MiB", 8 << 20}} {
+		var document bytes.Buffer
+		document.WriteString(`{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"logprobs":{"content":[`)
+		for document.Len() < size.bytes {
+			document.WriteString(entry + ",")
+		}
+		document.WriteString(entry + `]}}],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}`)
+		body := document.Bytes()
+
+		b.Run(size.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for i := 0; i < b.N; i++ {
+				writer, finalize := NewCachedTokensResponseWriter(httptest.NewRecorder(), 7, false)
+				for chunk := range slices.Chunk(body, 32<<10) {
+					_, _ = writer.Write(chunk)
+				}
+				if err := finalize(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type discardResponseWriter struct {
+	header http.Header
+}
+
+func (w *discardResponseWriter) Header() http.Header         { return w.header }
+func (w *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *discardResponseWriter) WriteHeader(int)             {}
+
+type sliceCaptureResponseWriter struct {
+	header http.Header
+	writes [][]byte
+}
+
+func (w *sliceCaptureResponseWriter) Header() http.Header { return w.header }
+func (w *sliceCaptureResponseWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, p)
+	return len(p), nil
+}
+func (w *sliceCaptureResponseWriter) WriteHeader(int) {}
+
+func TestResponseWriter_SSEContentChunkAllocs(t *testing.T) {
+	nonDataUsageChunk := []byte("event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + string(benchSSEChunk))
+	tests := []struct {
+		name        string
+		chunk       []byte
+		passthrough bool
+		splitFirst  bool
+	}{
+		{name: "single_event", chunk: benchSSEChunk},
+		{name: "multi_event", chunk: benchSSEMultiChunk},
+		{name: "passthrough_single_event", chunk: benchSSEChunk, passthrough: true},
+		{name: "after_split_frame_recovery", chunk: benchSSEChunk, splitFirst: true},
+		{name: "passthrough_after_split_frame_recovery", chunk: benchSSEChunk, passthrough: true, splitFirst: true},
+		{name: "usage_on_non_data_lines", chunk: nonDataUsageChunk},
+		{name: "passthrough_usage_on_non_data_lines", chunk: nonDataUsageChunk, passthrough: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &discardResponseWriter{header: http.Header{}}
+			var writer http.ResponseWriter
+			if tc.passthrough {
+				writer, _ = NewResponseWriter(sink, Options{OnUsage: func(map[string]any) {}}, true)
+			} else {
+				writer, _ = NewCachedTokensResponseWriter(sink, 48, true)
+			}
+			if tc.splitFirst {
+				writeChunk(t, writer, `data: {"choices":[{"delta":{"content":"a"}}`)
+				writeChunk(t, writer, "]}\n\n")
+			}
+
+			allocs := testing.AllocsPerRun(100, func() {
+				if _, err := writer.Write(tc.chunk); err != nil {
+					t.Errorf("Write failed: %v", err)
+				}
+			})
+			if allocs != 0 {
+				t.Errorf("allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_SSEContentChunkZeroCopyRecorder(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Body.Grow(len(benchSSEChunk))
+	writer, _ := NewCachedTokensResponseWriter(rec, 48, true)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		rec.Body.Reset()
+		if _, err := writer.Write(benchSSEChunk); err != nil {
+			t.Errorf("Write failed: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("allocs = %v, want 0", allocs)
+	}
+	if rec.Body.String() != string(benchSSEChunk) {
+		t.Errorf("body = %q, want %q", rec.Body.String(), string(benchSSEChunk))
+	}
+}
+
+func TestResponseWriter_SSEFastPathForwardsOriginalSlice(t *testing.T) {
+	capture := &sliceCaptureResponseWriter{header: http.Header{}}
+	writer, finalize := NewCachedTokensResponseWriter(capture, 48, true)
+
+	chunk1 := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+	if _, err := writer.Write(chunk1); err != nil {
+		t.Fatal(err)
+	}
+	if len(capture.writes) != 1 || &capture.writes[0][0] != &chunk1[0] {
+		t.Fatal("fast path copied content chunk instead of forwarding original slice")
+	}
+
+	nonDataUsage := []byte("event: \"usage\"\n: \"usage\"\nid: \"usage\"\ndata: {\"choices\":[{\"delta\":{\"content\":\"u\"}}]}\n\n")
+	capture.writes = nil
+	if _, err := writer.Write(nonDataUsage); err != nil {
+		t.Fatal(err)
+	}
+	if len(capture.writes) != 1 || &capture.writes[0][0] != &nonDataUsage[0] {
+		t.Fatal("fast path copied chunk with non-data usage lines instead of forwarding original slice")
+	}
+
+	// Split a frame across two writes, then confirm the next complete chunk
+	// re-enters the fast path and forwards its backing slice directly.
+	capture.writes = nil
+	part1 := []byte(`data: {"choices":[{"delta":{"content":"split"}}`)
+	part2 := []byte("]}\n\n")
+	if _, err := writer.Write(part1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(part2); err != nil {
+		t.Fatal(err)
+	}
+	afterSplit := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n")
+	capture.writes = nil
+	if _, err := writer.Write(afterSplit); err != nil {
+		t.Fatal(err)
+	}
+	if len(capture.writes) != 1 || &capture.writes[0][0] != &afterSplit[0] {
+		t.Fatal("writer did not recover to zero-copy fast path after split frame drained")
+	}
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseWriter_SSEFastPathEdgeCases(t *testing.T) {
+	contentLine := `data: {"choices":[{"delta":{"content":"hi"}}]}`
+	usageIn := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`
+	usageOut := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":7}}}`
+
+	tests := []struct {
+		name          string
+		chunks        [][]byte
+		dropUsageOnly bool
+		wantBody      string
+		wantObserved  int
+	}{
+		{
+			name:         "empty_nil_and_empty_slice_writes",
+			chunks:       [][]byte{nil, {}, []byte(contentLine + "\n\n"), []byte("data: " + usageIn + "\n\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageOut + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "crlf_content_and_usage",
+			chunks:       [][]byte{[]byte(contentLine + "\r\n\r\n"), []byte("data: " + usageIn + "\r\n\r\n")},
+			wantBody:     contentLine + "\r\n\r\ndata: " + usageOut + "\r\n\r\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "multi_event_content_only",
+			chunks:       [][]byte{[]byte(contentLine + "\n\n" + contentLine + "\n\n")},
+			wantBody:     contentLine + "\n\n" + contentLine + "\n\n",
+			wantObserved: 0,
+		},
+		{
+			name:         "multi_event_content_then_usage",
+			chunks:       [][]byte{[]byte(contentLine + "\n\ndata: " + usageIn + "\n\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageOut + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "multi_event_usage_then_content",
+			chunks:       [][]byte{[]byte("data: " + usageIn + "\n\n" + contentLine + "\n\n")},
+			wantBody:     "data: " + usageOut + "\n\n" + contentLine + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "spaceless_data_prefix_usage",
+			chunks:       [][]byte{[]byte("data:" + usageIn + "\n\n")},
+			wantBody:     "data: " + usageOut + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "extra_spaces_data_prefix_usage",
+			chunks:       [][]byte{[]byte("data:   " + usageIn + "\n\n")},
+			wantBody:     "data: " + usageOut + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "usage_on_non_data_lines",
+			chunks:       [][]byte{[]byte("event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + contentLine + "\n\n")},
+			wantBody:     "event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + contentLine + "\n\n",
+			wantObserved: 0,
+		},
+		{
+			name:          "drop_usage_only_in_mixed_chunk_then_pass_through",
+			chunks:        [][]byte{[]byte(contentLine + "\n\ndata: " + usageIn + "\n\ndata: [DONE]\n\n"), []byte(contentLine + "\n\n")},
+			dropUsageOnly: true,
+			wantBody:      contentLine + "\n\n\ndata: [DONE]\n\n" + contentLine + "\n\n",
+			wantObserved:  1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			cached := 7
+			observed := 0
+			writer, finalize := NewResponseWriter(rec, Options{
+				CachedTokens:       &cached,
+				DropUsageOnlyFrame: tc.dropUsageOnly,
+				OnUsage: func(map[string]any) {
+					observed++
+				},
+			}, true)
+
+			for _, chunk := range tc.chunks {
+				n, err := writer.Write(chunk)
+				if err != nil {
+					t.Fatalf("Write(%q) failed: %v", chunk, err)
+				}
+				if n != len(chunk) {
+					t.Fatalf("Write(%q) = %d, want %d", chunk, n, len(chunk))
+				}
+			}
+			if err := finalize(); err != nil {
+				t.Fatalf("finalize failed: %v", err)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("body =\n%q\nwant\n%q", got, tc.wantBody)
+			}
+			if observed != tc.wantObserved {
+				t.Errorf("observed = %d, want %d", observed, tc.wantObserved)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_SSEPassthroughFastPathEdgeCases(t *testing.T) {
+	contentLine := `data: {"choices":[{"delta":{"content":"hi"}}]}`
+	usageIn := `{"choices":[],"usage":{"prompt_tokens":64,"prompt_tokens_details":{"cached_tokens":49}}}`
+
+	tests := []struct {
+		name         string
+		chunks       [][]byte
+		wantBody     string
+		wantObserved int
+	}{
+		{
+			name:         "empty_nil_and_empty_slice_writes",
+			chunks:       [][]byte{nil, {}, []byte(contentLine + "\n\n"), []byte("data: " + usageIn + "\n\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageIn + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "crlf_content_and_usage",
+			chunks:       [][]byte{[]byte(contentLine + "\r\n\r\n"), []byte("data: " + usageIn + "\r\n\r\n")},
+			wantBody:     contentLine + "\r\n\r\ndata: " + usageIn + "\r\n\r\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "multi_event_content_only",
+			chunks:       [][]byte{[]byte(contentLine + "\n\n" + contentLine + "\n\n")},
+			wantBody:     contentLine + "\n\n" + contentLine + "\n\n",
+			wantObserved: 0,
+		},
+		{
+			name:         "multi_event_content_then_usage",
+			chunks:       [][]byte{[]byte(contentLine + "\n\ndata: " + usageIn + "\n\n")},
+			wantBody:     contentLine + "\n\ndata: " + usageIn + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "multi_event_usage_then_content",
+			chunks:       [][]byte{[]byte("data: " + usageIn + "\n\n" + contentLine + "\n\n")},
+			wantBody:     "data: " + usageIn + "\n\n" + contentLine + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "spaceless_data_prefix_usage",
+			chunks:       [][]byte{[]byte("data:" + usageIn + "\n\n")},
+			wantBody:     "data:" + usageIn + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "extra_spaces_data_prefix_usage",
+			chunks:       [][]byte{[]byte("data:   " + usageIn + "\n\n")},
+			wantBody:     "data:   " + usageIn + "\n\n",
+			wantObserved: 1,
+		},
+		{
+			name:         "usage_on_non_data_lines",
+			chunks:       [][]byte{[]byte("event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + contentLine + "\n\n")},
+			wantBody:     "event: \"usage\"\n: \"usage\"\nid: \"usage\"\n" + contentLine + "\n\n",
+			wantObserved: 0,
+		},
+		{
+			name:         "split_frame_recovery_then_usage",
+			chunks:       [][]byte{[]byte(`data: {"choices":[{"delta":{"content":"a"}}`), []byte("]}\n\n"), []byte(contentLine + "\n\n"), []byte("data: " + usageIn + "\n\n")},
+			wantBody:     `data: {"choices":[{"delta":{"content":"a"}}]}` + "\n\n" + contentLine + "\n\ndata: " + usageIn + "\n\n",
+			wantObserved: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			observed := 0
+			writer, finalize := NewResponseWriter(rec, Options{
+				OnUsage: func(map[string]any) {
+					observed++
+				},
+			}, true)
+
+			for _, chunk := range tc.chunks {
+				n, err := writer.Write(chunk)
+				if err != nil {
+					t.Fatalf("Write(%q) failed: %v", chunk, err)
+				}
+				if n != len(chunk) {
+					t.Fatalf("Write(%q) = %d, want %d", chunk, n, len(chunk))
+				}
+			}
+			if err := finalize(); err != nil {
+				t.Fatalf("finalize failed: %v", err)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("body =\n%q\nwant\n%q", got, tc.wantBody)
+			}
+			if observed != tc.wantObserved {
+				t.Errorf("observed = %d, want %d", observed, tc.wantObserved)
+			}
+		})
+	}
+}
+
+// benchSSEChunk is a realistic ~160-byte SSE content event from vLLM.
+var (
+	benchSSEChunk      = []byte(`data: {"id":"chatcmpl-abc123","object":"chat.completion.chunk","created":1730000000,"model":"llama-3.1-8b","choices":[{"index":0,"delta":{"content":" the"}}]}` + "\n\n")
+	benchSSEMultiChunk = append(slices.Clone(benchSSEChunk), benchSSEChunk...)
+)
+
+func BenchmarkResponseWriterSSEContentChunk(b *testing.B) {
+	cases := []struct {
+		name        string
+		chunk       []byte
+		passthrough bool
+	}{
+		{name: "single_event", chunk: benchSSEChunk},
+		{name: "multi_event", chunk: benchSSEMultiChunk},
+		{name: "passthrough_single_event", chunk: benchSSEChunk, passthrough: true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			sink := &discardResponseWriter{header: http.Header{}}
+			var writer http.ResponseWriter
+			if tc.passthrough {
+				writer, _ = NewResponseWriter(sink, Options{OnUsage: func(map[string]any) {}}, true)
+			} else {
+				writer, _ = NewCachedTokensResponseWriter(sink, 48, true)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(tc.chunk)))
+			for b.Loop() {
+				if _, err := writer.Write(tc.chunk); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
